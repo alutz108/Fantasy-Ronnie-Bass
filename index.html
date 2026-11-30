@@ -2176,7 +2176,7 @@ document.addEventListener("click", (e) => {
     buildRecapData(liveInfo, ctx, wk, part).then((data) => {
       ta.value = JSON.stringify(data);
       const what = data.recap ? `week ${data.recapWeek} recap (${data.recap.length} matchups)${data.lock ? " with the locked totals" : ""} and next week's key games (${(data.nextWeek && data.nextWeek.games.length) || 0})` : `week ${data.previewWeek} preview (${data.preview.length} matchups)`;
-      const nbNote = data.numbers ? ` The numbers (playoff odds, luck, coach rating${data.numbers.value ? ", team value" : ""}) are included.` : data.numbersError ? ` The numbers failed this time (${data.numbersError}), so tell Claude.` : "";
+      const nbNote = data.numbers ? ` The numbers (playoff odds, luck, coach rating${data.numbers.value ? ", team value" : ""}${data.numbers.schedule && Object.keys(data.numbers.schedule).length ? ", the remaining schedule" : ""}) are included.` : data.numbersError ? ` The numbers failed this time (${data.numbersError}), so tell Claude.` : "";
       if (status) status.textContent = `Done: ${what}.${nbNote} ${ta.value.length.toLocaleString()} characters. Tap Copy and send it to Claude.`;
     })
       .catch((err) => { if (status) status.textContent = "That didn’t work: " + (err && err.message ? err.message : "unknown error") + ". Try again in a minute."; })
@@ -3498,23 +3498,27 @@ function nbSim(input, opts) {
   const idx = new Map(ids.map((id, i) => [id, i]));
   const sched = remaining.map((w) => { const p = ((input.pairs && input.pairs[w]) || []).filter((x) => idx.has(x[0]) && idx.has(x[1])); const seen = new Set(p.flat()); return seen.size === n && p.length * 2 === n ? p.map(([a, b]) => [idx.get(a), idx.get(b)]) : null; });
   const rnd = nbRng(opts.seed != null ? opts.seed : (input.season || 0) * 100 + (input.week || 0) * 7 + n), byes = K === 6 ? 2 : 0;
-  const play = ids.map(() => 0), bye = ids.map(() => 0), pickCount = ids.map(() => new Array(Math.max(1, n - K)).fill(0)), winSum = ids.map(() => 0);
+  const play = ids.map(() => 0), bye = ids.map(() => 0), pickCount = ids.map(() => new Array(Math.max(1, n - K)).fill(0)), winSum = ids.map(() => 0), first = ids.map(() => 0);
+  // optional what-ifs: opts.force = [{ week, a, b }] makes a beat b in that week (the two scores are swapped if needed, so the week\u2019s median is unchanged)
+  const forceBy = {}; for (const f of opts.force || []) (forceBy[f.week] = forceBy[f.week] || []).push(f);
   const order = ids.map((_, i) => i), perm = (arr) => { for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; } return arr; };
   for (let s = 0; s < sims; s++) {
     const wins = wins0.slice(), pf = pf0.slice(), rp = rp0.slice();
     remaining.forEach((w, k) => {
       const sc = new Array(n); for (let i = 0; i < n; i++) sc[i] = mu[i] + sigma * nbNormal(rnd);
+      const fo = forceBy[w]; if (fo && sched[k]) for (const f of fo) { const ia = idx.get(f.a), ib = idx.get(f.b); if (ia != null && ib != null && sched[k].some(([x, y]) => (x === ia && y === ib) || (x === ib && y === ia)) && sc[ia] <= sc[ib]) { const t = sc[ia]; sc[ia] = sc[ib]; sc[ib] = t; } }
       const med = nbMedian(sc);
       for (let i = 0; i < n; i++) { wins[i] += sc[i] > med ? 1 : sc[i] < med ? 0 : 0.5; pf[i] += sc[i]; rp[i] += sc[i] * ratio[i]; }
       const pairs = sched[k] || (() => { const p = perm(order.slice()), out = []; for (let i = 0; i + 1 < n; i += 2) out.push([p[i], p[i + 1]]); return out; })();
       for (const [a, b] of pairs) { if (sc[a] > sc[b]) wins[a]++; else if (sc[a] < sc[b]) wins[b]++; else { wins[a] += 0.5; wins[b] += 0.5; } }
     });
     const seeded = order.slice().sort((a, b) => wins[b] - wins[a] || pf[b] - pf[a]);
+    first[seeded[0]]++;
     seeded.forEach((i, r) => { if (r < K) { play[i]++; if (r < byes) bye[i]++; } });
     seeded.slice(K).sort((a, b) => rp[a] - rp[b]).forEach((i, r) => { if (r < pickCount[i].length) pickCount[i][r]++; });
     for (let i = 0; i < n; i++) winSum[i] += wins[i];
   }
-  const rows = ids.map((id, i) => ({ id, playoff: play[i] / sims, bye: bye[i] / sims, projWins: nbR(winSum[i] / sims, 1), pick: pickCount[i].map((c) => c / sims),
+  const rows = ids.map((id, i) => ({ id, playoff: play[i] / sims, bye: bye[i] / sims, projWins: nbR(winSum[i] / sims, 1), first: first[i] / sims, pick: pickCount[i].map((c) => c / sims),
     expPick: pickCount[i].reduce((a, c, r) => a + c * (r + 1), 0) / Math.max(1, pickCount[i].reduce((a, c) => a + c, 0)) }));
   return { rows, sims, remaining, scheduleKnown: sched.every(Boolean) && sched.length > 0, sigma: nbR(sigma, 1) };
 }
@@ -3524,14 +3528,15 @@ function nbCompute(input) {
   const picture = nbPicture(input), sim = nbSim(input), allPlay = nbAllPlay(input), coach = nbCoach(input);
   const byId = new Map(sim.rows.map((r) => [r.id, r])), K = input.playoffTeams;
   const rows = picture.rows.map((r) => { const s = byId.get(r.id); return { id: r.id, seed: r.seed, record: `${r.w}-${r.l}${r.t ? "-" + r.t : ""}`, status: r.status, winsFromCut: r.winsFromCut, clinched: r.clinched, eliminated: r.eliminated,
-    playoff: r.clinched ? 1 : r.eliminated ? 0 : s.playoff, bye: s.bye, projWins: s.projWins }; });
+    playoff: r.clinched ? 1 : r.eliminated ? 0 : s.playoff, bye: s.bye, first: s.first, projWins: s.projWins }; });
   const rp = input.rosterPts || {}, out = rows.filter((r) => r.status === "out").map((r) => ({ id: r.id, pts: rp[r.id] != null ? rp[r.id] : (input.record[r.id] || {}).pf || 0 })).sort((a, b) => a.pts - b.pts);
   const race = out.map((r, i) => ({ pick: i + 1, id: r.id, pts: nbR(r.pts), gap: out[i + 1] ? nbR(out[i + 1].pts - r.pts) : null, p1: (byId.get(r.id) || { pick: [0] }).pick[0] || 0, expPick: nbR((byId.get(r.id) || { expPick: 0 }).expPick, 1) }));
   const odds1 = sim.rows.map((r) => ({ id: r.id, p1: r.pick[0] || 0, expPick: nbR(r.expPick, 1) })).filter((r) => r.p1 >= 0.005).sort((a, b) => b.p1 - a.p1);
   return { v: 1, season: input.season, week: input.week, asOf: input.asOf || null, perWeek: input.perWeek || 2, playoffTeams: K, startWeek: input.startWeek, weeksLeft: picture.weeksLeft,
     teams: input.teams.map((t) => ({ id: t.id, name: t.name, mgr: t.mgr })), picture: rows, race, odds1, allPlay: allPlay.map((r) => ({ id: r.id, apW: r.apW, apL: r.apL, apT: r.apT, h2hW: r.h2hW, h2hL: r.h2hL, h2hT: r.h2hT, medW: r.medW, medL: r.medL, medT: r.medT, expH2H: r.expH2H, luck: r.luck, wins: r.wins, fairWins: r.fairWins })),
     coach: coach.map((r) => ({ ...r, rating: nbR(r.rating, 4) })), deadline: input.deadline || null, value: input.value || null,
-    method: { sims: sim.sims, sigma: sim.sigma, scheduleKnown: sim.scheduleKnown, remaining: sim.remaining } };
+    method: { sims: sim.sims, sigma: sim.sigma, scheduleKnown: sim.scheduleKnown, remaining: sim.remaining },
+    schedule: sim.scheduleKnown ? Object.fromEntries(sim.remaining.map((w) => [w, ((input.pairs && input.pairs[w]) || []).map((q) => [q[0], q[1]])])) : {} };   // who plays whom in the weeks still to come
 }
 
 const nbPct = (p) => (p >= 0.995 ? ">99%" : p < 0.005 ? "<1%" : Math.round(p * 100) + "%");
