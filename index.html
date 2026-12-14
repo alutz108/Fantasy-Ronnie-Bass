@@ -2165,7 +2165,8 @@ function scenariosView(cx, p) {
   const cards = (sel === "all" ? S.teams.map((t, i) => scnTeamCard(S, sim, ex, i, false)) : [scnTeamCard(S, sim, ex, S.teams.findIndex((t) => String(t.id) === sel), true)]).join("");
   setTimeout(scnLiveKick, 0);
   const live = section("Live playoff seeding", `<div id="scn-live-body">${scnLiveBody()}</div>`, "Seeds as if the week ended right now: wins first (head-to-head plus the median game), then points for. They move until Sleeper finishes scoring.");
-  return `<div class="grid">${live}${opt}${sel === "all" ? overview : ""}${section(sel === "all" ? "Every team’s path (tap a name to open)" : "Path to the playoffs", cards)}</div>`;
+  const dsec = section("Live draft order", `<div id="scn-do-body">${scnDraftBody()}</div>`, "The 2027 first round if the week ended right now. Total points are starters plus bench from the locked weeks, plus this week’s live roster points.");
+  return `<div class="grid">${live}${dsec}${opt}${sel === "all" ? overview : ""}${section(sel === "all" ? "Every team’s path (tap a name to open)" : "Path to the playoffs", cards)}</div>`;
 }
 
 /* ---------- live seeding (Playoff Scenarios tab) ---------- */
@@ -2176,7 +2177,9 @@ async function scnLiveLoad() {
   const week = S.games[0].week; SCN_LIVE.busy = true;
   try {
     const id = scnLiveId();
-    const [lg, mu] = await Promise.all([sleeperGet(`/league/${id}`).catch(() => null), sleeperGet(`/league/${id}/matchups/${week}`)]);
+    const [lg, mu, ro, tp] = await Promise.all([sleeperGet(`/league/${id}`).catch(() => null), sleeperGet(`/league/${id}/matchups/${week}`),
+      sleeperGet(`/league/${id}/rosters`).catch(() => null), sleeperGet(`/league/${id}/traded_picks`).catch(() => null)]);
+    if (Array.isArray(ro)) SCN_LIVE.rosters = ro; if (Array.isArray(tp)) SCN_LIVE.picks = tp;
     if (!Array.isArray(mu) || !mu.length) throw new Error("no matchups");
     SCN_LIVE.data = mu; SCN_LIVE.week = week; SCN_LIVE.at = Date.now(); SCN_LIVE.st = "ok";
     SCN_LIVE.final = !!(lg && lg.settings && Number(lg.settings.last_scored_leg) >= week);
@@ -2184,10 +2187,17 @@ async function scnLiveLoad() {
   SCN_LIVE.busy = false; scnLiveDraw();
 }
 function scnLiveRows(S) {
-  const pts = new Map(), opp = new Map(), grp = new Map();
+  const pts = new Map(), opp = new Map(), grp = new Map(), rp = new Map();
   for (const x of SCN_LIVE.data) {
     if (x.roster_id == null) continue;
     pts.set(x.roster_id, Number(x.points) || 0);
+    // total roster points for the draft order: starters plus bench, never IR or taxi
+    const ro = (SCN_LIVE.rosters || []).find((q) => q.roster_id === x.roster_id), pp = x.players_points || {};
+    if (ro && Object.keys(pp).length) {
+      const out = new Set([...(ro.reserve || []), ...(ro.taxi || [])].map(String)); let tot = 0;
+      for (const p of x.players || []) if (!out.has(String(p))) tot += pp[p] || 0;
+      rp.set(x.roster_id, Math.round(tot * 100) / 100);
+    }
     if (x.matchup_id != null) { if (!grp.has(x.matchup_id)) grp.set(x.matchup_id, []); grp.get(x.matchup_id).push(x.roster_id); }
   }
   for (const g of grp.values()) if (g.length === 2) { opp.set(g[0], g[1]); opp.set(g[1], g[0]); }
@@ -2196,7 +2206,7 @@ function scnLiveRows(S) {
   const rows = S.teams.map((t) => {
     const p = pts.get(t.id) || 0, o = opp.get(t.id), op = o != null ? pts.get(o) || 0 : null;
     const h = !started || op == null ? 0 : p > op ? 1 : p === op ? 0.5 : 0, m = !started ? 0 : p > med ? 1 : p === med ? 0.5 : 0;
-    return { t, p, o, op, h, m, med, w: t.w + h + m, pf: t.pf + p };
+    return { t, p, o, op, h, m, med, w: t.w + h + m, pf: t.pf + p, rp: rp.has(t.id) ? rp.get(t.id) : null };
   });
   rows.sort((a, b) => b.w - a.w || b.pf - a.pf);
   rows.forEach((r, i) => { r.seed = i + 1; });
@@ -2235,7 +2245,28 @@ function scnRec(S, r) {
   const fw = Math.floor(w), half = w - fw;
   return half ? `${fw}-${games - fw - 1}-1` : `${fw}-${games - fw}`;
 }
-function scnLiveDraw() { const el = document.querySelector("#scn-live-body"); if (el) el.innerHTML = scnLiveBody(); }
+
+// the 2027 first-round order if the week ended right now: picks 1-6 to teams outside the playoffs by total roster points (fewest first),
+// 7-12 by the playoffs (assumed: the better seed always wins)
+function scnDraftBody() {
+  const S = scnSetup(); if (!S) return "";
+  if (!SCN_LIVE.data) return `<p class="muted">Waiting for this week’s scores from Sleeper…</p>`;
+  const { rows, started } = scnLiveRows(S), lock = (typeof LOCKED_WEEKS !== "undefined" && LOCKED_WEEKS && LOCKED_WEEKS[S.L.year]) || {};
+  const weeks = Array.from({ length: S.played }, (_, i) => i + 1);
+  const base = (id) => weeks.every((w) => lock[w] && typeof lock[w][id] === "number") ? weeks.reduce((a, w) => a + lock[w][id], 0) : null;
+  const teams = rows.map((r) => { const b = base(r.t.id), live = r.rp == null ? r.p : r.rp;
+    return { teamId: r.t.id, name: r.t.name, managerId: r.t.id, wins: r.w, losses: (S.played + S.left) * 2 - r.w, ties: 0, pf: r.pf, rosterPts: b == null ? null : Math.round((b + live) * 100) / 100, live, mgr: r.t.mgr, started: started }; });
+  const R = doRank({ teams }, S.K, []);
+  const by = new Map(teams.map((t) => [t.teamId, t])), owner = new Map();
+  for (const tp of SCN_LIVE.picks || []) if (String(tp.season) === String(S.L.year + 1) && Number(tp.round) === 1) owner.set(tp.roster_id, tp.owner_id);
+  const body = R.order.map((o) => {
+    const t = by.get(o.id), ow = owner.has(o.id) ? owner.get(o.id) : o.id, holder = ow !== o.id ? (by.get(ow) || {}).mgr : null, out = o.slot <= R.outCount;
+    const note = out ? (SCN_LIVE.final ? "Set" : "Can still move") : "Projected from the playoffs";
+    return [`<strong>1.${String(o.slot).padStart(2, "0")}</strong>`, `<strong>${esc(holder || t.mgr)}</strong>${holder ? ` <span class="muted">(${esc(t.mgr)}’s pick)</span>` : ""}`, out ? (o.pts == null ? "-" : f1(o.pts)) : "-", out && started ? `+${f1(t.live)}` : "-", note];
+  });
+  return `<p class="muted">Picks 1.01 to 1.${String(R.outCount).padStart(2, "0")} go to the teams outside the playoffs, fewest total points first. ${R.useBench ? "" : "Total points aren’t available, so points scored by starters are used. "}</p>${table(["Pick", "Team", "Total pts", "~This week", "~Status"], body)}`;
+}
+function scnLiveDraw() { const el = document.querySelector("#scn-live-body"); if (el) el.innerHTML = scnLiveBody(); const d = document.querySelector("#scn-do-body"); if (d) d.innerHTML = scnDraftBody(); }
 function scnLiveKick() {
   if (location.hash.slice(1) !== "scenarios" || !scnSetup()) return;
   if (SCN_LIVE.st === "idle" || Date.now() - SCN_LIVE.at > 30000) { SCN_LIVE.st = SCN_LIVE.st === "idle" ? "loading" : SCN_LIVE.st; scnLiveLoad(); }
