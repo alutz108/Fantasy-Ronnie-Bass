@@ -2163,8 +2163,89 @@ function scenariosView(cx, p) {
   const note = `Based on the Week ${S.n.week} Tuesday build (${esc(S.L.ed.date || "")}). ${S.left === 1 ? "With one week left every outcome is counted: a head-to-head and a median game for each team." : `${S.left} weeks are left, so the odds come from simulating them.`} Ties on wins go to points for. "Clinched" and "Out" mean certain whatever happens elsewhere (a points tie within 100 is treated as undecided and shown as a percentage).`;
   const overview = section("Where everyone stands", table(["Seed", "Team", "Record", "Playoffs", "Bye", "No. 1 seed", "Clinches with", "~Out with"], ov), note);
   const cards = (sel === "all" ? S.teams.map((t, i) => scnTeamCard(S, sim, ex, i, false)) : [scnTeamCard(S, sim, ex, S.teams.findIndex((t) => String(t.id) === sel), true)]).join("");
-  return `<div class="grid">${opt}${sel === "all" ? overview : ""}${section(sel === "all" ? "Every team’s path (tap a name to open)" : "Path to the playoffs", cards)}</div>`;
+  setTimeout(scnLiveKick, 0);
+  const live = section("Live playoff seeding", `<div id="scn-live-body">${scnLiveBody()}</div>`, "Seeds as if the week ended right now: wins first (head-to-head plus the median game), then points for. They move until Sleeper finishes scoring.");
+  return `<div class="grid">${live}${opt}${sel === "all" ? overview : ""}${section(sel === "all" ? "Every team’s path (tap a name to open)" : "Path to the playoffs", cards)}</div>`;
 }
+
+/* ---------- live seeding (Playoff Scenarios tab) ---------- */
+const SCN_LIVE = { st: "idle", data: null, at: 0, week: 0, final: false, timer: null, busy: false };
+const scnLiveId = () => (typeof liveInfo !== "undefined" && liveInfo && liveInfo.leagueId) || SLEEPER_DEFAULT.leagueId;
+async function scnLiveLoad() {
+  const S = scnSetup(); if (!S || SCN_LIVE.busy) return;
+  const week = S.games[0].week; SCN_LIVE.busy = true;
+  try {
+    const id = scnLiveId();
+    const [lg, mu] = await Promise.all([sleeperGet(`/league/${id}`).catch(() => null), sleeperGet(`/league/${id}/matchups/${week}`)]);
+    if (!Array.isArray(mu) || !mu.length) throw new Error("no matchups");
+    SCN_LIVE.data = mu; SCN_LIVE.week = week; SCN_LIVE.at = Date.now(); SCN_LIVE.st = "ok";
+    SCN_LIVE.final = !!(lg && lg.settings && Number(lg.settings.last_scored_leg) >= week);
+  } catch (e) { if (!SCN_LIVE.data) SCN_LIVE.st = "err"; else SCN_LIVE.stale = true; }
+  SCN_LIVE.busy = false; scnLiveDraw();
+}
+function scnLiveRows(S) {
+  const pts = new Map(), opp = new Map(), grp = new Map();
+  for (const x of SCN_LIVE.data) {
+    if (x.roster_id == null) continue;
+    pts.set(x.roster_id, Number(x.points) || 0);
+    if (x.matchup_id != null) { if (!grp.has(x.matchup_id)) grp.set(x.matchup_id, []); grp.get(x.matchup_id).push(x.roster_id); }
+  }
+  for (const g of grp.values()) if (g.length === 2) { opp.set(g[0], g[1]); opp.set(g[1], g[0]); }
+  const started = [...pts.values()].some((v) => v > 0), n = S.teams.length;
+  const vals = S.teams.map((t) => pts.get(t.id) || 0).sort((a, b) => a - b), med = (vals[n / 2 - 1] + vals[n / 2]) / 2;
+  const rows = S.teams.map((t) => {
+    const p = pts.get(t.id) || 0, o = opp.get(t.id), op = o != null ? pts.get(o) || 0 : null;
+    const h = !started || op == null ? 0 : p > op ? 1 : p === op ? 0.5 : 0, m = !started ? 0 : p > med ? 1 : p === med ? 0.5 : 0;
+    return { t, p, o, op, h, m, med, w: t.w + h + m, pf: t.pf + p };
+  });
+  rows.sort((a, b) => b.w - a.w || b.pf - a.pf);
+  rows.forEach((r, i) => { r.seed = i + 1; });
+  return { rows, started, med };
+}
+const scnWL = (w) => { const x = Math.round(w * 2) / 2; return x; };
+function scnLiveBody() {
+  const S = scnSetup(); if (!S) return "";
+  const btn = `<button class="btn small" id="scn-live-refresh" type="button">Refresh now</button>`;
+  if (!SCN_LIVE.data) {
+    return SCN_LIVE.st === "err"
+      ? `<p class="muted">Couldn’t reach Sleeper right now, so there are no live scores to show. ${btn}</p>`
+      : `<p class="muted">Loading this week’s scores from Sleeper…</p>`;
+  }
+  const { rows, started, med } = scnLiveRows(S), K = S.K, bye = S.bye;
+  const ft = (d) => new Date(d).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const status = SCN_LIVE.final ? `<span class="pill win">Final</span> Week ${esc(SCN_LIVE.week)} is complete.`
+    : started ? `<span class="pill even">Live</span> Updated ${esc(ft(SCN_LIVE.at))}${SCN_LIVE.stale ? " (Sleeper didn’t answer the last try)" : ""}. Refreshes every minute.`
+    : `<span class="pill even">Not started</span> No points yet for Week ${esc(SCN_LIVE.week)}, so this is the order going in.`;
+  const body = rows.map((r) => {
+    const mv = S.teams.find((t) => t.id === r.t.id).seed - r.seed;
+    const arrow = !started || mv === 0 ? "" : mv > 0 ? ` <span class="pos">▲${mv}</span>` : ` <span class="neg">▼${-mv}</span>`;
+    const oname = r.o != null ? (S.teams.find((t) => t.id === r.o) || {}).mgr || "" : "";
+    const h2h = !started || r.op == null ? "-" : r.p === r.op ? `Tied with ${esc(oname)}` : `${r.p > r.op ? `<span class="pos">Winning</span> by ${f1(r.p - r.op)}` : `<span class="neg">Losing</span> by ${f1(r.op - r.p)}`} vs ${esc(oname)}`;
+    const mdn = !started ? "" : r.m === 1 ? ` · <span class="pos">above median</span>` : r.m === 0.5 ? ` · on the median` : ` · <span class="neg">below median</span>`;
+    const spot = r.seed <= bye ? `<span class="pos"><strong>Bye</strong></span>` : r.seed <= K ? `In` : `<span class="neg">Out</span>`;
+    return [r.seed, `<strong>${esc(r.t.mgr)}</strong>${arrow} <span class="muted sm-name hide-sm">${esc(r.t.name)}</span>${started ? `<span class="show-sm sm-sub">${f1(r.p)} pts · ${h2h}${mdn}</span>` : ""}`, esc(scnRec(S, r)), started ? f1(r.p) : "-", `${h2h}${mdn}`, spot];
+  });
+  const inn = rows[K - 1], out = rows[K];
+  const cut = started && inn && out ? `<p class="muted">Last playoff spot right now: <strong>${esc(inn.t.mgr)}</strong>. First team out: <strong>${esc(out.t.mgr)}</strong>${inn.w === out.w ? `, level on wins and ${f1(inn.pf - out.pf)} points behind in the tiebreaker` : `, ${scnWL(inn.w - out.w)} win${inn.w - out.w === 1 ? "" : "s"} back`}.</p>` : "";
+  return `<p>${status} ${SCN_LIVE.final ? "" : btn}</p>${cut}${table(["Seed", "Team", "Record", "~Points", "~This week", "Spot"], body)}`;
+}
+// record if the week ended right now: wins from the going-in record plus the live results, losses fill in the rest
+function scnRec(S, r) {
+  const games = (S.played + S.left) * 2, w = r.w;
+  const fw = Math.floor(w), half = w - fw;
+  return half ? `${fw}-${games - fw - 1}-1` : `${fw}-${games - fw}`;
+}
+function scnLiveDraw() { const el = document.querySelector("#scn-live-body"); if (el) el.innerHTML = scnLiveBody(); }
+function scnLiveKick() {
+  if (location.hash.slice(1) !== "scenarios" || !scnSetup()) return;
+  if (SCN_LIVE.st === "idle" || Date.now() - SCN_LIVE.at > 30000) { SCN_LIVE.st = SCN_LIVE.st === "idle" ? "loading" : SCN_LIVE.st; scnLiveLoad(); }
+  if (!SCN_LIVE.timer) SCN_LIVE.timer = setInterval(() => {
+    if (location.hash.slice(1) !== "scenarios") { clearInterval(SCN_LIVE.timer); SCN_LIVE.timer = null; return; }
+    if (!document.hidden && !SCN_LIVE.final) scnLiveLoad();
+  }, 60000);
+}
+document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("#scn-live-refresh")) scnLiveLoad(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && location.hash.slice(1) === "scenarios" && !SCN_LIVE.final && SCN_LIVE.data) scnLiveLoad(); });
 
 /* ---------- pages ---------- */
 const pages = {
